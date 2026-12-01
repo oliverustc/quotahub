@@ -1,0 +1,25 @@
+# Secrets & local config
+/config.yaml
+/.env
+*.env
+/secrets/
+
+# Runtime data & backups
+/data/
+/backups/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Python / virtualenv / OS
+/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+Thumbs.db
+.DS_Store
+
+# Local one-off migration & probe scripts
+/install/migrate_*.py
+/install/probe_*.py

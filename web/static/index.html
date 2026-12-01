@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>quota-hub · 额度面板</title>
+<link rel="stylesheet" href="/static/style.css?v=2">
+</head>
+<body>
+<header>
+  <h1>quota-hub</h1>
+  <span id="conn" class="dot" title="SSE 连接状态"></span>
+  <span id="updated" class="muted"></span>
+  <button id="refresh">刷新额度（零消耗）</button>
+</header>
+<main>
+  <section id="groups" class="groups"></section>
+  <aside class="side">
+    <h2>调度</h2>
+    <ul id="jobs" class="jobs"></ul>
+    <h2>事件流</h2>
+    <ul id="events" class="events"></ul>
+  </aside>
+</main>
+<script src="/static/app.js?v=3"></script>
+</body>
+</html>

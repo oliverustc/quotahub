@@ -1,0 +1,98 @@
+# quota-hub 唯一配置入口模板。复制为 config.yaml 并填入你的本机路径与账号后运行。
+# 新增 agent = providers/ 下加插件包 + 此处加一段，核心零改动。
+schema_version: 1
+
+web:
+  host: 127.0.0.1
+  port: 8790
+
+data_dir: data
+snapshot_retention_days: 30
+
+jobs:
+  ping_grid:
+    cron: ["0 5 * * *", "1 10 * * *", "2 15 * * *", "3 20 * * *"]
+  sample:
+    interval_minutes: 120
+  model_watch:
+    cron: ["0 9 * * 1"]
+  checkin:
+    cron: ["0 10 * * *"]         # 每日签到窗 10:00（UTC+8）开；2h 采样兜底重试
+
+analysis:
+  thresholds: [80, 95]          # 越线告警档位（%）
+  alert_dedup_minutes: 30
+  rollover_tol_short_s: 180     # 5h 级窗口轮转判定容差
+  rollover_tol_long_s: 900      # 7d 级窗口轮转判定容差
+
+providers:
+  codex:
+    enabled: true
+    exe: C:\Users\<user>\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe
+    ping_model: gpt-6-luna
+    fallback_models: [gpt-6-luna, gpt-6-sol, gpt-6.1-sol, gpt-6-astra]
+    read_timeout_s: 90
+    ping:
+      retries: 2
+      retry_wait_s: 60
+      budget_s: 600
+      timeout_s: 300
+    accounts:                      # 根键 = 账号邮箱（服务内唯一身份）；tags 区分运行环境
+      - id: user1@example.com
+        tags: [windows]
+        codex_home: ~/.codex
+      - id: user2@example.com
+        tags: [windows]
+        codex_home: C:\Users\<user>\.codex_cli
+
+  antigravity:
+    enabled: true
+    ping_model: gemini-4-hydrogen-low
+    fallback_models: [gemini-4-hydrogen-low, gemini-4-carbon-low, gemini-4-neon-low]
+    docs_url: https://antigravity.google/docs/models.md
+    read_timeout_s: 45
+    anchor_tolerance_s: 60
+    ping:
+      retries: 2
+      retry_wait_s: 30
+      budget_s: 300
+      timeout_s: 150
+      print_timeout: 120s
+    accounts:
+      - id: user1@example.com
+        tags: [windows]
+        cmd: [C:\Users\<user>\.gemini\bin\agy.exe]
+      - id: user2@example.com
+        tags: [debian-wsl]
+        cmd: [C:\Windows\System32\wsl.exe, -d, Debian, --cd, "~", --, /home/<user>/.gemini/bin/agy]
+      - id: user3@example.com
+        tags: [ubuntu-wsl]
+        cmd: [C:\Windows\System32\wsl.exe, -d, Ubuntu-24.04, --cd, "~", --, /home/<user>/.local/bin/agy]
+      # 如需锚定 Claude/GPT 桶，复制上面任一行改 id 并加 bucket: claude 即可
+      # - id: someone@example.com
+      #   tags: [windows]
+      #   cmd: [C:\Users\<user>\.gemini\bin\agy.exe]
+      #   bucket: claude
+      #   ping_model: claude-sonnet-5-5-low
+
+  qodercn:
+    enabled: true
+    env_file: secrets/qodercn.env
+    read_timeout_s: 20
+    accounts:                      # 根键 = 接口返回邮箱；无邮箱的关联账号用登录名
+      - id: personal-account-id
+        token_env: QODERCN_ACCESS_TOKEN_1
+        checkin: true               # 个人 Pro 号每日签到（+100 credits）；团队号无此活动
+      - id: team-user@example.com
+        token_env: QODERCN_ACCESS_TOKEN_2
+
+notifiers:
+  logfile:
+    enabled: true
+  feishu:
+    enabled: false
+    env_file: secrets/feishu.env      # 运行时自读 FEISHU_APP_ID / FEISHU_APP_SECRET，绝不入库入日志
+    chat_id: oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    domain: https://open.feishu.cn
+    # card=每轮 ping 网格后的全量额度卡片图；daily_summary=仅有增量（轮转/重置卡）时的文本。
+    notify_types: [alert, warn, model_watch, checkin, daily_summary, card]
