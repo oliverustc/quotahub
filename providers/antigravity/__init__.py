@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from core.models import QuotaSnapshot, Window, PingResult, Event
 from providers.base import Provider, Account, FREE_READ, PING, MODEL_WATCH, NO_CONSOLE_WINDOW
+from .command import run_agy
 from .reader import read_usage, read_credits, parse_iso, _parse_json_envelope
 from .watch import watch_agy
 
@@ -165,9 +166,7 @@ class AntigravityProvider(Provider):
                 s_arg = _settings_arg_for(cmd_prefix)
                 if s_arg:
                     cmd.extend(["--settings", s_arg])
-                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                   encoding="utf-8", errors="replace", timeout=timeout,
-                                   cwd=os.path.expanduser("~"), creationflags=NO_CONSOLE_WINDOW)
+                r = run_agy(cmd, timeout=timeout)
                 dt = round(time.time() - t0, 1)
                 try:
                     data = _parse_json_envelope(r.stdout)

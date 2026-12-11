@@ -3,10 +3,8 @@ from __future__ import annotations
 
 import datetime
 import json
-import os
-import subprocess
 
-from providers.base import NO_CONSOLE_WINDOW
+from .command import run_agy
 
 
 def _parse_json_envelope(stdout):
@@ -19,11 +17,9 @@ def _parse_json_envelope(stdout):
 
 def run_slash_json(cmd_prefix, slash_cmd, timeout=45):
     try:
-        r = subprocess.run(
+        r = run_agy(
             [*cmd_prefix, "-p", slash_cmd, "--output-format", "json", "--print-timeout", "30s"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout, cwd=os.path.expanduser("~"),
-            creationflags=NO_CONSOLE_WINDOW)
+            timeout=timeout)
     except Exception as e:
         return None, f"执行异常: {e}"
     try:

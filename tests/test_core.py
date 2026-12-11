@@ -267,12 +267,23 @@ class TestAntigravityReader(unittest.TestCase):
         from providers.antigravity import reader
 
         response = subprocess.CompletedProcess([], 0, '{"status":"SUCCESS"}', "")
-        with patch.object(reader.subprocess, "run", return_value=response) as run:
+        with patch.object(subprocess, "run", return_value=response) as run:
             data, error = reader.run_slash_json(["wsl.exe", "--", "agy"], "/usage")
         self.assertEqual(data, {"status": "SUCCESS"})
         self.assertIsNone(error)
         self.assertEqual(run.call_args.kwargs["creationflags"],
                          getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertIsNone(run.call_args.kwargs["env"])
+
+    def test_windows_quota_reads_disable_the_cli_updater(self):
+        from providers.antigravity import reader
+
+        response = subprocess.CompletedProcess([], 0, '{"status":"SUCCESS"}', "")
+        with patch("os.name", "nt"), patch.dict(os.environ, {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}):
+            with patch.object(subprocess, "run", return_value=response) as run:
+                reader.run_slash_json([r"C:\bin\agy.exe"], "/usage")
+            self.assertEqual(run.call_args.kwargs["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+            self.assertEqual(os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
 
 
 class TestBurn(Base):

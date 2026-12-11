@@ -1,14 +1,12 @@
 """Antigravity ping 模型退役巡检：各账号 `agy models` + 官方 models.md 下线公告。正常静默。"""
 from __future__ import annotations
 
-import os
 import re
-import subprocess
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from core.models import Event
-from providers.base import NO_CONSOLE_WINDOW
+from .command import run_agy
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
 _FAMILY_MAP = [
@@ -70,9 +68,7 @@ def _find_retirement(docs_text, family_label):
 
 def _list_models(display, cmd_prefix):
     try:
-        r = subprocess.run([*cmd_prefix, "models"], stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, encoding="utf-8", errors="replace", timeout=60,
-                           cwd=os.path.expanduser("~"), creationflags=NO_CONSOLE_WINDOW)
+        r = run_agy([*cmd_prefix, "models"], timeout=60)
     except Exception as e:
         return display, None, f"执行失败: {e}"
     if r.returncode != 0:
