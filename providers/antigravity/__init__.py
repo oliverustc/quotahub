@@ -8,7 +8,6 @@ import re
 import shutil
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 from core.models import QuotaSnapshot, Window, PingResult, Event
 from providers.base import Provider, Account, FREE_READ, PING, MODEL_WATCH, NO_CONSOLE_WINDOW
@@ -134,14 +133,12 @@ class AntigravityProvider(Provider):
     def read(self, account: Account) -> QuotaSnapshot:
         cmd = account.conf["cmd"]
         timeout = self.conf.get("read_timeout_s", 45)
-        with ThreadPoolExecutor(max_workers=2) as sub:
-            f_lim = sub.submit(read_usage, cmd, timeout)
-            f_crd = sub.submit(read_credits, cmd, timeout)
-            groups, l_err = f_lim.result()
-            remaining, c_err = f_crd.result()
+        # 同账号串行执行 /usage 与 /credits，避免 token 到期刷新时双进程并发非原子覆写 antigravity-oauth-token
+        groups, l_err = read_usage(cmd, timeout)
         if l_err or not groups:
             return QuotaSnapshot(provider=self.name, account=account.id, ok=False,
                                  error=l_err or "空返回", source=f"/usage|{self._bucket(account)}")
+        remaining, c_err = read_credits(cmd, timeout)
         credits = None if c_err else {"kind": "balance", "remaining": remaining}
         return QuotaSnapshot(provider=self.name, account=account.id,
                              windows=_normalize(groups, account.id), credits=credits,
