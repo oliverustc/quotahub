@@ -4,24 +4,52 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>quota-hub · 额度面板</title>
-<link rel="stylesheet" href="/static/style.css?v=2">
+<link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header>
-  <h1>quota-hub</h1>
-  <span id="conn" class="dot" title="SSE 连接状态"></span>
-  <span id="updated" class="muted"></span>
-  <button id="refresh">刷新额度（零消耗）</button>
+  <div class="brand">
+    <h1>quota-hub</h1>
+    <span id="conn-badge" class="conn-badge" title="SSE 实时推送连接状态">
+      <i id="conn" class="dot"></i>
+      <span id="conn-text">连接中</span>
+    </span>
+    <span id="updated" class="muted"></span>
+  </div>
+  <div class="header-actions">
+    <span id="toast" class="toast" hidden></span>
+    <button id="refresh" type="button">刷新额度（零消耗）</button>
+  </div>
 </header>
 <main>
-  <section id="groups" class="groups"></section>
+  <div class="content">
+    <section id="overview" class="overview" aria-label="状态总览"></section>
+    <section id="groups" class="groups"></section>
+  </div>
   <aside class="side">
-    <h2>调度</h2>
-    <ul id="jobs" class="jobs"></ul>
-    <h2>事件流</h2>
-    <ul id="events" class="events"></ul>
+    <section class="side-box">
+      <div class="side-head">
+        <h2>调度</h2>
+      </div>
+      <ul id="jobs" class="jobs"></ul>
+    </section>
+    <section class="side-box side-events">
+      <div class="side-head">
+        <h2>事件流</h2>
+        <div class="side-tools">
+          <div id="event-filters" class="filters" role="tablist" aria-label="事件筛选">
+            <button type="button" class="filter-btn on" role="tab" aria-selected="true" data-filter="clean">精简</button>
+            <button type="button" class="filter-btn" role="tab" aria-selected="false" data-filter="important">重要</button>
+            <button type="button" class="filter-btn" role="tab" aria-selected="false" data-filter="pinned">置顶</button>
+            <button type="button" class="filter-btn" role="tab" aria-selected="false" data-filter="raw">原始</button>
+          </div>
+          <button type="button" id="clear-events" class="clear-btn" title="清空未置顶事件">清空</button>
+        </div>
+      </div>
+      <ul id="events" class="events"></ul>
+    </section>
   </aside>
 </main>
-<script src="/static/app.js?v=3"></script>
+<script src="/static/app.js"></script>
 </body>
 </html>

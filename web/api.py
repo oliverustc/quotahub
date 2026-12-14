@@ -8,14 +8,21 @@ import threading
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from core.models import Event
 from core.summary import build_summary
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+class _NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
 
 def create_app(app) -> FastAPI:
@@ -51,6 +58,13 @@ def create_app(app) -> FastAPI:
 
     api = FastAPI(title="quota-hub", lifespan=lifespan)
 
+    @api.middleware("http")
+    async def _guard_post_csrf(request: Request, call_next):
+        if request.method == "POST" and request.url.path.startswith("/api/"):
+            if request.headers.get("x-requested-with") != "quota-hub":
+                return JSONResponse({"detail": "missing X-Requested-With header"}, status_code=403)
+        return await call_next(request)
+
     def summary_data():
         return build_summary(app.providers, app.store, app.scheduler)
 
@@ -83,6 +97,11 @@ def create_app(app) -> FastAPI:
         app.store.dismiss_event(key)
         return {"ok": True}
 
+    @api.post("/api/events/clear")
+    def _clear_events():
+        cleared = app.store.dismiss_unpinned_events()
+        return {"ok": True, "cleared": cleared}
+
     @api.post("/api/refresh")
     def _refresh():
         if not refresh_busy.acquire(blocking=False):
@@ -91,7 +110,9 @@ def create_app(app) -> FastAPI:
         def run():
             try:
                 app.pipeline.read_all()
-                app.bus.publish(Event("info", "手动刷新完成（零消耗）"))
+                app.bus.publish(Event("info", "手动刷新完成（零消耗）", data={"source": "manual_refresh"}))
+            except Exception as e:
+                app.bus.publish(Event("warn", f"手动刷新异常：{e}", level="warn", data={"source": "manual_refresh"}))
             finally:
                 with cache_lock:
                     cache["ts"] = 0.0
@@ -119,10 +140,11 @@ def create_app(app) -> FastAPI:
 
         return StreamingResponse(gen(), media_type="text/event-stream")
 
-    api.mount("/static", StaticFiles(directory=STATIC), name="static")
+    api.mount("/static", _NoCacheStaticFiles(directory=STATIC), name="static")
 
     @api.get("/")
     def _index():
-        return FileResponse(os.path.join(STATIC, "index.html"))
+        return FileResponse(os.path.join(STATIC, "index.html"),
+                            headers={"Cache-Control": "no-cache"})
 
     return api
