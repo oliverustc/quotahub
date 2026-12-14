@@ -133,9 +133,33 @@ class Store:
     def history(self, provider: str, account: str, window_id: str, since: float) -> list[dict]:
         with self._conn() as c:
             return [dict(r) for r in c.execute(
-                "SELECT ts, used_percent, resets_at FROM snapshots "
+                "SELECT ts, used_percent, resets_at, remaining, unit FROM snapshots "
                 "WHERE provider=? AND account=? AND window_id=? AND ts>=? AND ok=1 ORDER BY ts",
                 (provider, account, window_id, since))]
+
+    def prev_balance_snapshot(self, provider: str, account: str, window_id: str,
+                              before_ts: float) -> dict | None:
+        with self._conn() as c:
+            r = c.execute(
+                "SELECT ts, remaining FROM snapshots "
+                "WHERE provider=? AND account=? AND window_id=? "
+                "AND ts<? AND ok=1 AND remaining IS NOT NULL "
+                "ORDER BY ts DESC LIMIT 1",
+                (provider, account, window_id, before_ts),
+            ).fetchone()
+        return dict(r) if r else None
+
+    def prev_window_snapshot(self, provider: str, account: str, window_id: str,
+                             resets_at: int, before_ts: float) -> dict | None:
+        with self._conn() as c:
+            r = c.execute(
+                "SELECT ts, used_percent FROM snapshots "
+                "WHERE provider=? AND account=? AND window_id=? AND resets_at=? "
+                "AND ts<? AND ok=1 AND used_percent IS NOT NULL "
+                "ORDER BY ts DESC LIMIT 1",
+                (provider, account, window_id, resets_at, before_ts),
+            ).fetchone()
+        return dict(r) if r else None
 
     def add_event(self, ev: Event):
         with self._conn() as c:
@@ -160,6 +184,11 @@ class Store:
     def dismiss_event(self, key: str):
         with self._conn() as c:
             c.execute("UPDATE events SET dismissed=1 WHERE key=?", (key,))
+
+    def dismiss_unpinned_events(self) -> int:
+        with self._conn() as c:
+            cur = c.execute("UPDATE events SET dismissed=1 WHERE dismissed=0 AND pinned=0")
+            return cur.rowcount
 
     def add_ping(self, p: PingResult):
         with self._conn() as c:
