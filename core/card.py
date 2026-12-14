@@ -18,11 +18,12 @@ OK = (63, 185, 111)
 WARN = (224, 166, 58)
 ALERT = (224, 90, 90)
 
-TITLES = {"codex": "Codex", "antigravity": "Antigravity", "qodercn": "Qoder CN"}
+TITLES = {"codex": "Codex", "antigravity": "Antigravity", "qodercn": "Qoder CN", "deepseek": "DeepSeek"}
 PROVIDER_COLORS = {
     "codex": (111, 155, 216),      # 雾蓝
     "antigravity": (95, 179, 161),  # 灰青
     "qodercn": (154, 143, 208),    # 灰紫
+    "deepseek": (216, 155, 111),   # 琥珀橙
 }
 DEFAULT_COLOR = (91, 141, 239)
 _FONT_DIR = "C:/Windows/Fonts/"
@@ -84,7 +85,19 @@ def _rem_pct(w: dict) -> int | None:
     return max(0, min(100, round(100 - w["used_percent"])))
 
 
+def _fmt_money(amount, unit: str | None) -> str:
+    u = (unit or "").upper()
+    sym = "¥" if u == "CNY" else ("$" if u == "USD" else "")
+    return f"{sym}{float(amount):.2f}" + (f" {u}" if u else "")
+
+
+def _is_balance_window(w: dict) -> bool:
+    return w.get("used_percent") is None and w.get("remaining") is not None and w.get("total") is None
+
+
 def _rem_text(w: dict) -> str:
+    if _is_balance_window(w):
+        return _fmt_money(w["remaining"], w.get("unit"))
     if w.get("remaining") is not None and w.get("total") is not None:
         return f"剩 {_fmt_num(w['remaining'])} / {_fmt_num(w['total'])}"
     rem = _rem_pct(w)
@@ -127,7 +140,26 @@ class _Card:
         self.y += dy
 
 
-def _window_block(c: _Card, w: dict, now: float, pad: int):
+def _window_block(c: _Card, w: dict, now: float, pad: int, credits: dict | None = None):
+    if _is_balance_window(w):
+        ab = w.get("alert_below")
+        low = ab is not None and w["remaining"] < ab
+        c.text(w.get("label") or w.get("id") or "", pad, 24, MUTED)
+        c.text(_rem_text(w), pad, 28, ALERT if low else TEXT, bold=True, right=True)
+        c.advance(42)
+        sub_parts = []
+        if credits and credits.get("kind") == "money":
+            tu, gr = credits.get("topped_up"), credits.get("granted")
+            cur = credits.get("currency")
+            if tu is not None:
+                sub_parts.append(f"充值 {_fmt_money(tu, cur).split(' ')[0]}")
+            if gr:
+                sub_parts.append(f"赠金 {_fmt_money(gr, cur).split(' ')[0]}")
+        if low:
+            sub_parts.append(f"低于警戒线 {ab}")
+        c.text(" · ".join(sub_parts) if sub_parts else "预付费余额", pad, 22, ALERT if low else MUTED)
+        c.advance(40)
+        return
     rem = _rem_pct(w)
     c.text(w.get("label") or w.get("id") or "", pad, 24, MUTED)
     c.text(_rem_text(w), pad, 26, TEXT, bold=True, right=True)
@@ -197,7 +229,7 @@ def _build_card(a: dict, cw: int, now: float, pc: tuple) -> _Card:
             c.advance(32)
     wins = sorted(a.get("windows") or [], key=lambda w: 0 if w.get("id") == "plan" else 1)
     for w in wins:
-        _window_block(c, w, now, pad)
+        _window_block(c, w, now, pad, credits=a.get("credits"))
     metas = _meta_lines(a)
     if metas:
         c.rect(pad, c.y, cw - pad * 2, 1, LINE)

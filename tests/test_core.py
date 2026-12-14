@@ -907,6 +907,126 @@ class TestHardening(Base):
         self.assertEqual(mode, "wal")
         self.assertTrue({"idx_snap_pa", "idx_meta_pa", "idx_events_key"}.issubset(idxs))
 
+    def test_summary_includes_prev_same_window_snapshot(self):
+        from core.summary import build_summary
+
+        s1 = QuotaSnapshot("fake", "a", windows=[Window("5h", "5h", 12, NOW + 3600, 18000)], fetched_at=NOW - 1200)
+        s2 = QuotaSnapshot("fake", "a", windows=[Window("5h", "5h", 25, NOW + 3600, 18000)], fetched_at=NOW)
+        self.store.add_snapshot(s1)
+        self.store.add_snapshot(s2)
+        p = FakeProvider(s1, s2)
+        summary = build_summary([p], self.store)
+        w = summary["accounts"][0]["windows"][0]
+        self.assertEqual(w["prev_ts"], NOW - 1200)
+        self.assertEqual(w["prev_used_percent"], 12)
+
+    def test_dismiss_unpinned_events_preserves_pinned(self):
+        e1 = Event("info", "keep me")
+        e2 = Event("info", "drop me")
+        self.store.add_event(e1)
+        self.store.add_event(e2)
+        self.store.pin_event(e1.key, True)
+        cleared = self.store.dismiss_unpinned_events()
+        self.assertEqual(cleared, 1)
+        rem = self.store.recent_events()
+        self.assertEqual([r["key"] for r in rem], [e1.key])
+
+
+class TestDeepSeekProvider(Base):
+    def test_normalize_and_read_with_apk_key(self):
+        from providers.deepseek import DeepSeekProvider, normalize
+
+        payload = {
+            "is_available": True,
+            "balance_infos": [{
+                "currency": "CNY",
+                "total_balance": "120.28",
+                "granted_balance": "0.00",
+                "topped_up_balance": "120.28",
+            }],
+        }
+        s = normalize(payload, "DeepSeek", alert_below=20)
+        self.assertEqual(s.provider, "deepseek")
+        self.assertEqual(s.plan, "API 预付费")
+        self.assertEqual(len(s.windows), 1)
+        self.assertEqual(s.windows[0].id, "balance-cny")
+        self.assertAlmostEqual(s.windows[0].remaining, 120.28)
+        self.assertIsNone(s.windows[0].used_percent)
+        self.assertIsNone(s.windows[0].total)
+        self.assertEqual(s.credits["kind"], "money")
+        self.assertAlmostEqual(s.credits["topped_up"], 120.28)
+
+        with tempfile.TemporaryDirectory() as td:
+            env_file = os.path.join(td, "deepseek.env")
+            with open(env_file, "w", encoding="utf-8") as f:
+                f.write("APK_KEY=sk-test-dummy\n")
+            p = DeepSeekProvider({"env_file": env_file, "accounts": [{"id": "DeepSeek", "key_env": "APK_KEY", "alert_below": 20}]})
+            p.name = "deepseek"
+            with patch("providers.deepseek.fetch_balance", return_value=payload) as mock_fetch:
+                got = p.read(p.accounts()[0])
+        self.assertTrue(got.ok)
+        mock_fetch.assert_called_once()
+        self.assertAlmostEqual(got.windows[0].remaining, 120.28)
+
+    def test_low_balance_alert_dedup_and_reset_after_topup(self):
+        def bsnap(rem, ts):
+            return QuotaSnapshot(
+                "deepseek", "DeepSeek",
+                windows=[Window("balance-cny", "账户余额", None, None, None, remaining=rem, unit="CNY",
+                                extra={"alert_below": 20})],
+                credits={"kind": "money", "currency": "CNY", "total": rem, "topped_up": rem, "granted": 0.0},
+                plan="API 预付费", fetched_at=ts,
+            )
+
+        self.ingest(bsnap(25.0, NOW - 300))
+        self.assertEqual([e for e in self.events if e.level == "alert"], [])
+
+        # 跌破 20 -> 报一次 alert
+        self.ingest(bsnap(19.5, NOW - 200))
+        alerts = [e for e in self.events if e.level == "alert"]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("19.50", alerts[0].text)
+
+        # 持续低于 20 -> 去重不再重复报
+        self.ingest(bsnap(15.0, NOW - 100))
+        self.assertEqual(len([e for e in self.events if e.level == "alert"]), 1)
+
+        # 充值回到 >=20 后再跌破 -> 重新报警
+        self.ingest(bsnap(100.0, NOW - 50))
+        self.ingest(bsnap(18.0, NOW))
+        self.assertEqual(len([e for e in self.events if e.level == "alert"]), 2)
+
+    def test_summary_history_and_card_render_for_balance(self):
+        from core.summary import build_summary
+        from core.card import render
+        from providers.deepseek import DeepSeekProvider
+
+        p = DeepSeekProvider({"accounts": [{"id": "DeepSeek", "alert_below": 20}]})
+        p.name = "deepseek"
+        s1 = QuotaSnapshot("deepseek", "DeepSeek",
+                           windows=[Window("balance-cny", "账户余额", None, None, None, remaining=125.0, unit="CNY")],
+                           credits={"kind": "money", "currency": "CNY", "total": 125.0, "topped_up": 125.0, "granted": 0.0},
+                           plan="API 预付费", fetched_at=NOW - 3600)
+        s2 = QuotaSnapshot("deepseek", "DeepSeek",
+                           windows=[Window("balance-cny", "账户余额", None, None, None, remaining=120.28, unit="CNY")],
+                           credits={"kind": "money", "currency": "CNY", "total": 120.28, "topped_up": 120.28, "granted": 0.0},
+                           plan="API 预付费", fetched_at=NOW)
+        self.store.add_snapshot(s1)
+        self.store.add_snapshot(s2)
+
+        summary = build_summary([p], self.store)
+        w = summary["accounts"][0]["windows"][0]
+        self.assertAlmostEqual(w["remaining"], 120.28)
+        self.assertAlmostEqual(w["prev_remaining"], 125.0)
+        self.assertEqual(w["alert_below"], 20)
+
+        hist = self.store.history("deepseek", "DeepSeek", "balance-cny", NOW - 7200)
+        self.assertEqual([h["remaining"] for h in hist], [125.0, 120.28])
+
+        img = render(summary, now=NOW)
+        self.assertEqual(img.size[0], 750)
+        self.assertGreater(img.size[1], 200)
+
 
 if __name__ == "__main__":
     unittest.main()

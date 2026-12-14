@@ -23,8 +23,12 @@ def cmd_read(app, args):
             print(f"[{now}] {s.account:<28} ⚠️ 读取失败: {s.error}")
             rc = 1
             continue
-        wins = " | ".join(f"{w.label} 剩{'-' if w.used_percent is None else str(round(100 - w.used_percent)) + '%'}→{_fmt(w.resets_at)}"
-                          for w in s.windows)
+        wins = " | ".join(
+            (f"{w.label} {w.remaining:.2f} {w.unit or ''}".strip()
+             if (w.used_percent is None and w.remaining is not None and w.total is None)
+             else f"{w.label} 剩{'-' if w.used_percent is None else str(round(100 - w.used_percent)) + '%'}→{_fmt(w.resets_at)}")
+            for w in s.windows
+        )
         c = s.credits or {}
         ctxt = ""
         if c.get("kind") == "cards":

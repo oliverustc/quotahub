@@ -45,6 +45,9 @@ def after_snapshot(store: Store, snap: QuotaSnapshot, prev_rows: list[dict],
         alert = _threshold(store, snap, w, conf, now)
         if alert:
             events.append(alert)
+        bal_alert = _balance_alert(store, snap, w, conf, now)
+        if bal_alert:
+            events.append(bal_alert)
 
     store.kv_set("rolls", rolls)
     _credit_events(store, snap, snap.fetched_at)
@@ -79,6 +82,35 @@ def _threshold(store: Store, snap: QuotaSnapshot, w, conf: dict, now: float):
     return Event(level, f"{snap.account} {w.label} 剩余 {rem}%（≤{100 - hit}%）",
                  level=level, provider=snap.provider, account=snap.account,
                  data={"window": w.id, "used": w.used_percent, "stage": hit})
+
+
+def _balance_alert(store: Store, snap: QuotaSnapshot, w, conf: dict, now: float):
+    """纯余额型窗口（无 total/used_percent）低于阈值报警，跌破期间只报一次，充值恢复后重置。"""
+    if w.used_percent is not None or w.remaining is None or w.total is not None:
+        return
+    a = conf.get("analysis") or {}
+    below = (w.extra or {}).get("alert_below")
+    if below is None:
+        below = a.get("balance_alert_below")
+    if below is None:
+        return
+    dedup = store.kv_get("balance_thresh", {})
+    key = f"{snap.provider}/{snap.account}:{w.id}"
+    if w.remaining >= below:
+        if key in dedup:
+            dedup.pop(key)
+            store.kv_set("balance_thresh", dedup)
+        return
+    rec = dedup.get(key) or {}
+    if rec.get("below") == below:
+        return
+    dedup[key] = {"below": below, "ts": now}
+    store.kv_set("balance_thresh", dedup)
+    sym = "¥" if (w.unit or "").upper() == "CNY" else ("$" if (w.unit or "").upper() == "USD" else "")
+    unit = f" {w.unit}" if w.unit else ""
+    return Event("alert", f"{snap.account} {w.label} 剩余 {sym}{w.remaining:.2f}{unit}（<{sym}{below}）",
+                 level="alert", provider=snap.provider, account=snap.account,
+                 data={"window": w.id, "remaining": w.remaining, "unit": w.unit, "below": below})
 
 
 def _credit_events(store: Store, snap: QuotaSnapshot, now: float):
