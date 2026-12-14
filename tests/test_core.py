@@ -1028,5 +1028,201 @@ class TestDeepSeekProvider(Base):
         self.assertGreater(img.size[1], 200)
 
 
+class TestDynamicSchedulingAndJitter(Base):
+    def test_sample_root_times_respects_bounds_and_min_gap(self):
+        import random
+        from core.scheduler import sample_root_times
+
+        rng = random.Random(42)
+        start_ts, end_ts = 1000.0, 2200.0  # 20 分钟窗口
+        for _ in range(30):
+            ts = sample_root_times(3, start_ts, end_ts, min_gap_s=180.0, rng=rng)
+            self.assertEqual(len(ts), 3)
+            self.assertTrue(all(start_ts <= t <= end_ts for t in ts))
+            ordered = sorted(ts)
+            self.assertGreaterEqual(ordered[1] - ordered[0], 179.9)
+            self.assertGreaterEqual(ordered[2] - ordered[1], 179.9)
+
+    def test_avoid_collision_only_pushes_forward(self):
+        import random
+        from core.scheduler import _avoid_collision
+
+        rng = random.Random(7)
+        t = _avoid_collision(1000.0, [990.0, 1050.0], (30.0, 60.0), rng=rng)
+        self.assertGreaterEqual(t, 1080.0)
+
+    def test_window_is_active_differs_for_codex_and_antigravity(self):
+        from providers.antigravity import AntigravityProvider
+        from providers.codex import CodexProvider
+
+        agy = AntigravityProvider({"accounts": []})
+        codex = CodexProvider({"accounts": []})
+        w_zero = Window("5h", "5小时", 0, NOW + 3600, 18000)
+        w_used = Window("5h", "5小时", 5, NOW + 3600, 18000)
+        w_exp = Window("5h", "5小时", 5, NOW - 10, 18000)
+
+        self.assertTrue(agy.window_is_active(w_zero, NOW))
+        self.assertFalse(agy.window_is_active(w_exp, NOW))
+        self.assertFalse(codex.window_is_active(w_zero, NOW))
+        self.assertTrue(codex.window_is_active(w_used, NOW))
+        self.assertFalse(codex.window_is_active(w_exp, NOW))
+
+    def test_pick_ping_prompt_pool(self):
+        from providers.base import DEFAULT_PING_PROMPTS, pick_ping_prompt
+
+        self.assertIn(pick_ping_prompt({}), DEFAULT_PING_PROMPTS)
+        self.assertIn(pick_ping_prompt({"prompts": ["alpha", "beta"]}), ("alpha", "beta"))
+        self.assertEqual(pick_ping_prompt({"prompts": "solo"}), "solo")
+
+    def test_ping_account_skips_active_and_waits_near_expiry(self):
+        class MultiFake(FakeProvider):
+            def __init__(self, snaps):
+                super().__init__(*snaps)
+                self.ping_calls = 0
+
+            def ping(self, account, budget_start):
+                from core.models import PingResult
+                self.ping_calls += 1
+                return PingResult(self.name, account.id, True, f"{account.id} OK")
+
+        now_real = time.time()
+        # 远未过期（剩余 3000s > 180s）→ 应直接跳过 ping
+        s_active = QuotaSnapshot("fake", "a", windows=[Window("5h", "5h", 10, int(now_real + 3000), 18000)])
+        p1 = MultiFake([s_active, s_active])
+        pipe1 = Pipeline([p1], self.store, self.bus, {})
+        r1 = pipe1.ping_account(p1, p1.accounts()[0], skip_if_active=True, wait_expire_max_s=180)
+        self.assertEqual(p1.ping_calls, 0)
+        self.assertTrue(r1.ok)
+        self.assertEqual(r1.verdict, "窗口未过期(跳过)")
+
+        # 临期（剩余 30s <= 180s）→ 应等待过期 + 随机延迟后再 ping
+        slept = []
+        p2 = MultiFake([
+            QuotaSnapshot("fake", "a", windows=[Window("5h", "5h", 10, int(now_real + 30), 18000)]),
+            QuotaSnapshot("fake", "a", windows=[Window("5h", "5h", 0, int(now_real + 18050), 18000)]),
+        ])
+        pipe2 = Pipeline([p2], self.store, self.bus, {})
+        r2 = pipe2.ping_account(p2, p2.accounts()[0], skip_if_active=True,
+                                wait_expire_max_s=180, post_expire_delay_s=(20, 40),
+                                sleep_fn=slept.append)
+        self.assertEqual(p2.ping_calls, 1)
+        self.assertEqual(len(slept), 1)
+        self.assertGreaterEqual(slept[0], 45.0)
+        self.assertLessEqual(slept[0], 75.0)
+        self.assertEqual(r2.verdict, "锚定✔ 新窗口")
+
+    def test_sample_staggers_same_provider_only(self):
+        class ThreeAcctProvider(Provider):
+            name = "agy"
+            capabilities = {FREE_READ}
+
+            def accounts(self):
+                return [Account(f"u{i}", f"u{i}", {}) for i in range(3)]
+
+            def read(self, account):
+                return QuotaSnapshot(self.name, account.id, windows=[])
+
+        p = ThreeAcctProvider({})
+        slept = []
+        pipe = Pipeline([p], self.store, self.bus, {"jobs": {"sample": {"stagger_s": [5, 10]}}})
+        pipe.sample(sleep_fn=slept.append)
+        self.assertEqual(len(slept), 2)
+        self.assertTrue(all(5.0 <= s <= 10.0 for s in slept))
+
+        # 手动 read_all 默认零等待
+        slept.clear()
+        pipe.read_all(sleep_fn=slept.append)
+        self.assertEqual(slept, [])
+
+    def test_dynamic_scheduler_root_chain_and_recovery(self):
+        import datetime
+        import random
+        from core.scheduler import Scheduler
+
+        tz = datetime.datetime.now().astimezone().tzinfo
+        day = datetime.date(2026, 12, 14)
+        early_ts = datetime.datetime(day.year, day.month, day.day, 4, 30, tzinfo=tz).timestamp()
+        r1_done_ts = datetime.datetime(day.year, day.month, day.day, 5, 2, tzinfo=tz).timestamp()
+        next_reset_ts = int(r1_done_ts + 18000)  # ~10:02
+
+        class TwoAcctPing(Provider):
+            name = "agy"
+            capabilities = {FREE_READ, PING}
+
+            def __init__(self):
+                super().__init__({})
+                self.pinged = []
+
+            def accounts(self):
+                return [Account("a1", "a1", {}), Account("a2", "a2", {})]
+
+            def read(self, account):
+                return QuotaSnapshot(self.name, account.id,
+                                     windows=[Window("5h", "5h", 0, next_reset_ts, 18000)])
+
+            def ping(self, account, budget_start):
+                from core.models import PingResult
+                self.pinged.append(account.id)
+                return PingResult(self.name, account.id, True, f"{account.id} OK")
+
+        p = TwoAcctPing()
+        pipe = Pipeline([p], self.store, self.bus, {})
+        finish_calls = []
+        pipe.finish_round = lambda order=None: finish_calls.append(order)
+
+        conf = {
+            "jobs": {
+                "ping_grid": {
+                    "root_window": ["04:50", "05:10"],
+                    "min_gap_s": 180,
+                    "followup_delay_s": [20, 60],
+                    "followup_min_gap_s": [30, 60],
+                    "rounds_per_day": 4,
+                    "cutoff_time": "21:30",
+                    "skip_if_active": False,
+                },
+                "sample": {"interval_minutes": 120, "jitter_s": 300},
+            }
+        }
+
+        cur = [early_ts]
+        sched = Scheduler(pipe, self.store, conf, now_fn=lambda: cur[0], rng=random.Random(1))
+        try:
+            r1_jobs = [j for j in sched.sched.get_jobs() if j.id.startswith("ping_2026-12-14_r1_")]
+            self.assertEqual(len(r1_jobs), 2)
+            t_list = sorted(j.trigger.run_date.timestamp() for j in r1_jobs)
+            self.assertGreaterEqual(t_list[1] - t_list[0], 179.9)
+
+            # 模拟依次执行第 1 轮两个账号：第一个完成不推卡，第二个完成才推卡并均预约第 2 轮
+            cur[0] = r1_done_ts
+            j1, j2 = r1_jobs[0], r1_jobs[1]
+            sched.sched.remove_job(j1.id)
+            sched._run_account_ping(*j1.args)
+            self.assertEqual(len(finish_calls), 0)
+
+            sched.sched.remove_job(j2.id)
+            sched._run_account_ping(*j2.args)
+            self.assertEqual(len(finish_calls), 1)
+
+            r2_jobs = [j for j in sched.sched.get_jobs() if j.id.startswith("ping_2026-12-14_r2_")]
+            self.assertEqual(len(r2_jobs), 2)
+            r2_times = sorted(j.trigger.run_date.timestamp() for j in r2_jobs)
+            self.assertGreaterEqual(r2_times[0], next_reset_ts + 20.0)
+            self.assertGreaterEqual(r2_times[1] - r2_times[0], 29.9)
+        finally:
+            sched.shutdown()
+
+        # 模拟白天 09:00 重启：新 Scheduler 应从库中恢复第 2 轮预约
+        midday_ts = datetime.datetime(day.year, day.month, day.day, 9, 0, tzinfo=tz).timestamp()
+        sched2 = Scheduler(pipe, self.store, conf, now_fn=lambda: midday_ts, rng=random.Random(2))
+        try:
+            rec_jobs = [j for j in sched2.sched.get_jobs() if j.id.startswith("ping_2026-12-14_r2_")]
+            self.assertEqual(len(rec_jobs), 2)
+            for j in rec_jobs:
+                self.assertGreaterEqual(j.trigger.run_date.timestamp(), next_reset_ts + 20.0)
+        finally:
+            sched2.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

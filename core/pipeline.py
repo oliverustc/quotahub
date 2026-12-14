@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import random
 import threading
 import time
 import uuid
@@ -16,6 +17,18 @@ from providers.base import FREE_READ, PING, MODEL_WATCH, CHECKIN
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CHECKIN_LEASE_S = 120
+
+
+def _parse_range(val, default: tuple[float, float]) -> tuple[float, float]:
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        v = max(0.0, float(val))
+        return (v, v)
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        lo, hi = max(0.0, float(val[0])), max(0.0, float(val[1]))
+        return (min(lo, hi), max(lo, hi))
+    return default
 
 
 def _fmt(ts):
@@ -67,30 +80,70 @@ class Pipeline:
         for event in events:
             self.bus.publish(event)
 
-    def _read_targets(self, targets) -> list[QuotaSnapshot]:
+    def _read_targets(self, targets, stagger_s: tuple[float, float] | None = None,
+                      sleep_fn=time.sleep) -> list[QuotaSnapshot]:
         if not targets:
             return []
-        with ThreadPoolExecutor(max_workers=len(targets)) as ex:
-            futs = [ex.submit(p.read, a) for p, a in targets]
-            snaps = []
-            for (p, a), f in zip(targets, futs):
+        if not stagger_s or stagger_s[1] <= 0:
+            with ThreadPoolExecutor(max_workers=len(targets)) as ex:
+                futs = [ex.submit(p.read, a) for p, a in targets]
+                snaps = []
+                for (p, a), f in zip(targets, futs):
+                    try:
+                        snap = f.result()
+                    except Exception as e:
+                        snap = QuotaSnapshot(p.name, a.id, ok=False, error=str(e))
+                    self._ingest(p, a, snap)
+                    snaps.append(snap)
+            return snaps
+
+        # 跨 provider 并行，同 provider 内随机顺序错峰读取，打破同 IP 并发采样指纹
+        lo, hi = min(stagger_s[0], stagger_s[1]), max(stagger_s[0], stagger_s[1])
+        by_provider: dict[str, list[tuple]] = {}
+        for p, a in targets:
+            by_provider.setdefault(p.name, []).append((p, a))
+
+        def run_group(group: list[tuple]) -> dict[tuple[str, str], QuotaSnapshot]:
+            order = list(group)
+            if len(order) > 1:
+                random.shuffle(order)
+            out = {}
+            for idx, (p, a) in enumerate(order):
+                if idx > 0:
+                    delay = random.uniform(lo, hi)
+                    if delay > 0:
+                        sleep_fn(delay)
                 try:
-                    snap = f.result()
+                    snap = p.read(a)
                 except Exception as e:
                     snap = QuotaSnapshot(p.name, a.id, ok=False, error=str(e))
                 self._ingest(p, a, snap)
-                snaps.append(snap)
-        return snaps
+                out[(p.name, a.id)] = snap
+            return out
 
-    def read_all(self) -> list[QuotaSnapshot]:
-        return self._read_targets(self._targets(FREE_READ))
+        results_map: dict[tuple[str, str], QuotaSnapshot] = {}
+        with ThreadPoolExecutor(max_workers=len(by_provider)) as ex:
+            futs = [ex.submit(run_group, grp) for grp in by_provider.values()]
+            for f in futs:
+                results_map.update(f.result())
+        return [results_map[(p.name, a.id)] for p, a in targets]
 
-    def sample(self):
+    def read_all(self, stagger_s: tuple[float, float] | None = None,
+                 sleep_fn=time.sleep) -> list[QuotaSnapshot]:
+        return self._read_targets(self._targets(FREE_READ), stagger_s=stagger_s, sleep_fn=sleep_fn)
+
+    def sample(self, sleep_fn=time.sleep):
         """静默采样：只更新状态/计数/阈值，不产生每日汇总。顺带兜底签到。"""
-        self.read_all()
+        sample_conf = (self.conf.get("jobs") or {}).get("sample") or {}
+        raw_stagger = sample_conf.get("stagger_s")
+        stagger = _parse_range(raw_stagger, (0.0, 0.0)) if raw_stagger is not None else None
+        self.read_all(stagger_s=stagger, sleep_fn=sleep_fn)
         self.checkin()
 
-    def _ping_one(self, provider, account, start, preflight=None, allow_reanchor=True):
+    def _ping_one(self, provider, account, start, preflight=None, allow_reanchor=True, *,
+                  skip_if_active: bool = False, wait_expire_max_s: float = 180.0,
+                  post_expire_delay_s: tuple[float, float] = (20.0, 120.0),
+                  sleep_fn=time.sleep):
         pre = preflight if preflight is not None else provider.read(account)
         self._ingest(provider, account, pre)
         if not allow_reanchor:
@@ -100,6 +153,24 @@ class Pipeline:
                                  f"{account.id} 窗口已过期，跳过手动 ping", attempts=0)
                 self._record_ping(res)
                 return res
+        if skip_if_active and pre.ok:
+            w = provider.anchor_window(pre, account)
+            now = time.time()
+            if provider.window_is_active(w, now):
+                rem = w.resets_at - now
+                if rem <= wait_expire_max_s:
+                    lo, hi = _parse_range(post_expire_delay_s, (20.0, 120.0))
+                    wait_s = max(0.0, rem) + (random.uniform(lo, hi) if hi > 0 else 0.0)
+                    if wait_s > 0:
+                        sleep_fn(wait_s)
+                    start = time.time()
+                else:
+                    verdict = "窗口未过期(跳过)"
+                    msg = f"{account.id} 窗口未过期，跳过 ping | {_windows_text(provider, pre, account)} | {verdict}"
+                    res = PingResult(provider.name, account.id, True, msg,
+                                     verdict=verdict, attempts=0, before=pre, after=pre)
+                    self._record_ping(res)
+                    return res
         res = provider.ping(account, start)
         post = provider.read(account)
         res.before, res.after = pre, post
@@ -112,6 +183,26 @@ class Pipeline:
         self._ingest(provider, account, post, count_rollover=False)
         self._record_ping(res)
         return res
+
+    def ping_account(self, provider, account, *, skip_if_active: bool = True,
+                     allow_reanchor: bool = True, wait_expire_max_s: float = 180.0,
+                     post_expire_delay_s: tuple[float, float] = (20.0, 120.0),
+                     sleep_fn=time.sleep) -> PingResult:
+        """单账号执行一轮 ping（供动态链式调度调用）。"""
+        try:
+            return self._ping_one(
+                provider, account, time.time(),
+                allow_reanchor=allow_reanchor,
+                skip_if_active=skip_if_active,
+                wait_expire_max_s=wait_expire_max_s,
+                post_expire_delay_s=post_expire_delay_s,
+                sleep_fn=sleep_fn,
+            )
+        except Exception as e:
+            failed = PingResult(provider.name, account.id, False, f"{account.id} ERROR {e}",
+                                verdict="状态未知")
+            self._record_ping(failed)
+            return failed
 
     def _record_ping(self, res):
         self.store.add_ping(res)
@@ -148,6 +239,18 @@ class Pipeline:
         if summary:
             self.bus.publish(Event("daily_summary", f"📊 {summary}", data={"summary": summary}))
         return results
+
+    def finish_round(self, order: list[tuple[str, str]] | None = None):
+        """一轮动态 ping 全部账号收尾：补读非 PING provider + 增量汇总 + 推送飞书卡片图。"""
+        if order is None:
+            order = [(p.name, a.id) for p, a in self._targets(PING)]
+        summary = analysis.drain_summary(self.store, order)
+        if summary:
+            self.bus.publish(Event("daily_summary", f"📊 {summary}", data={"summary": summary}))
+        non_ping = [(p, a) for p, a in self._targets(FREE_READ) if PING not in p.capabilities]
+        if non_ping:
+            self._read_targets(non_ping)
+        self.push_card()
 
     def ping_grid_with_card(self):
         self.ping_grid()

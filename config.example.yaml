@@ -11,9 +11,20 @@ snapshot_retention_days: 30
 
 jobs:
   ping_grid:
-    cron: ["0 5 * * *", "1 10 * * *", "2 15 * * *", "3 20 * * *"]
+    # 动态链式模式：每日在 04:50~05:10 内为同 provider 多账号独立抽根（间隔 >=3 分钟），
+    # 后续轮次按各账号真实 resets_at 过期后再延迟 20~120 秒动态预约，最多 4 轮且不晚于 21:30
+    root_window: ["04:50", "05:10"]
+    min_gap_s: 180
+    followup_delay_s: [20, 120]
+    followup_min_gap_s: [30, 90]
+    rounds_per_day: 4
+    cutoff_time: "21:30"
+    skip_if_active: true
+    wait_expire_max_s: 180
   sample:
     interval_minutes: 120
+    jitter_s: 300
+    stagger_s: [5, 25]
   model_watch:
     cron: ["0 9 * * 1"]
   checkin:

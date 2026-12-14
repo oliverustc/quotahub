@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import random
 import subprocess
 from dataclasses import dataclass
 
@@ -21,6 +22,20 @@ CHECKIN = "checkin"
 
 # pythonw.exe 启动子进程时，避免 Windows 为后台命令创建控制台窗口。
 NO_CONSOLE_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+DEFAULT_PING_PROMPTS = ("hi", "hello", "hey", "ok", "1", "yo")
+
+
+def pick_ping_prompt(ping_conf: dict | None = None) -> str:
+    """从极简词池随机抽取 ping 文本，避免同 IP 重复发送完全相同的固定字面量。"""
+    raw = (ping_conf or {}).get("prompts")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(raw, (list, tuple)):
+        pool = [str(x).strip() for x in raw if str(x).strip()]
+        if pool:
+            return random.choice(pool)
+    return random.choice(DEFAULT_PING_PROMPTS)
 
 
 @dataclass
@@ -48,6 +63,11 @@ class Provider:
     def anchor_window(self, snap: QuotaSnapshot, account: Account):
         """返回用于锚定判定的 Window（默认取 '5h'）。"""
         return snap.window("5h")
+
+    def window_is_active(self, window, now: float) -> bool:
+        """判定锚定窗口当前是否处于已激活且未过期状态。
+        默认只要 resets_at > now 即视为激活；空窗会漂移 resets_at 的 provider（如 Codex）需覆写。"""
+        return bool(window and window.resets_at and window.resets_at > now)
 
     def display_windows(self, snap: QuotaSnapshot, account: Account):
         """ping 汇报行里展示的窗口子集（默认全部）。"""

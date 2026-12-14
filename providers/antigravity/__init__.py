@@ -10,7 +10,7 @@ import subprocess
 import time
 
 from core.models import QuotaSnapshot, Window, PingResult, Event
-from providers.base import Provider, Account, FREE_READ, PING, MODEL_WATCH, NO_CONSOLE_WINDOW
+from providers.base import Provider, Account, FREE_READ, PING, MODEL_WATCH, NO_CONSOLE_WINDOW, pick_ping_prompt
 from .command import run_agy
 from .reader import read_usage, read_credits, parse_iso, _parse_json_envelope
 from .watch import watch_agy
@@ -158,7 +158,8 @@ class AntigravityProvider(Provider):
             cid = ""
             try:
                 t0 = time.time()
-                cmd = [*cmd_prefix, "-p", "hi", "--model", model, "--disable-slash-commands",
+                prompt = pick_ping_prompt(pc)
+                cmd = [*cmd_prefix, "-p", prompt, "--model", model, "--disable-slash-commands",
                        "--output-format", "json", "--print-timeout", print_timeout]
                 s_arg = _settings_arg_for(cmd_prefix)
                 if s_arg:

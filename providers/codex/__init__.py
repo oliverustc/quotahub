@@ -6,7 +6,7 @@ import subprocess
 import time
 
 from core.models import QuotaSnapshot, Window, PingResult, Event
-from providers.base import Provider, Account, FREE_READ, PING, MODEL_WATCH, NO_CONSOLE_WINDOW
+from providers.base import Provider, Account, FREE_READ, PING, MODEL_WATCH, NO_CONSOLE_WINDOW, pick_ping_prompt
 from .rpc import read_limits
 from .watch import watch_codex
 
@@ -68,6 +68,11 @@ class CodexProvider(Provider):
         return [Account(id=a["id"], label=a["id"], conf=a)
                 for a in self.conf.get("accounts") or []]
 
+    def window_is_active(self, window, now: float) -> bool:
+        # Codex 空窗时服务端会把 resetsAt 漂移成 now+5h，只有已产生消耗才算真正激活
+        return bool(window and window.resets_at and window.resets_at > now
+                    and (window.used_percent or 0) > 0)
+
     def read(self, account: Account) -> QuotaSnapshot:
         home = os.path.expanduser(account.conf.get("codex_home") or "~/.codex")
         res, err = read_limits(self.conf["exe"], home, self.conf.get("read_timeout_s", 90))
@@ -91,8 +96,9 @@ class CodexProvider(Provider):
         for attempt in range(1, retries + 2):
             try:
                 t0 = time.time()
+                prompt = pick_ping_prompt(pc)
                 r = subprocess.run(
-                    [self.conf["exe"], "exec", "hi", "--ephemeral", "--skip-git-repo-check",
+                    [self.conf["exe"], "exec", prompt, "--ephemeral", "--skip-git-repo-check",
                      "-c", f"model={model}"],
                     stdin=subprocess.DEVNULL, capture_output=True, text=True,
                     encoding="utf-8", errors="replace", timeout=timeout,
