@@ -105,7 +105,7 @@ class Scheduler:
         if sample.get("interval_minutes"):
             jitter = int(sample["jitter_s"]) if sample.get("jitter_s") else None
             self.sched.add_job(
-                pipeline.sample,
+                self._run_sample,
                 IntervalTrigger(minutes=sample["interval_minutes"], jitter=jitter, timezone=self._tz),
                 id="sample", name="静默采样", misfire_grace_time=300,
                 coalesce=True, max_instances=1,
@@ -132,6 +132,18 @@ class Scheduler:
 
     def _ping_targets(self) -> list[tuple]:
         return [(p, a) for p in self.pipeline.providers if PING in p.capabilities for a in p.accounts()]
+
+    def _run_sample(self):
+        self.pipeline.sample()
+        rw = self._pg_conf.get("root_window")
+        if rw and len(rw) == 2:
+            now_dt = self._now_dt()
+            root_end_ts = _day_ts(now_dt.date(), rw[1], self._tz)
+            if now_dt.timestamp() >= root_end_ts - 15:
+                try:
+                    self.recover_today(now_dt.date())
+                except Exception as e:
+                    _LOG.warning("recover_today after sample failed: %s", e)
 
     def _setup_dynamic_ping(self, pg: dict):
         rw = pg.get("root_window")
@@ -277,6 +289,9 @@ class Scheduler:
                 if done >= rounds_per_day:
                     continue
                 next_round = done + 1
+                jid = f"ping_{day_str}_r{next_round}_{_safe_id(p.name)}_{_safe_id(a.id)}"
+                if self.sched.get_job(jid) is not None:
+                    continue
                 resets_at = self._latest_anchor_resets_at(p, a)
                 if resets_at and resets_at > now_ts:
                     base_ts = resets_at
@@ -303,6 +318,30 @@ class Scheduler:
         day_obj = datetime.date.fromisoformat(day_str)
         cutoff_ts = _day_ts(day_obj, pg.get("cutoff_time") or "21:30", self._tz)
 
+        targets = self._ping_targets()
+        current = next((a for p, a in targets if p.name == provider.name and a.id == account.id), None)
+        should_finish_round = False
+        order = [(p.name, a.id) for p, a in targets]
+        if current is None:
+            with self._plan_lock:
+                plan = self._load_plan(day_str)
+                round_prefix = f"ping_{day_str}_r{round_no}_"
+                others_pending = any(
+                    j.id.startswith(round_prefix) and j.id != job_id
+                    for j in self.sched.get_jobs()
+                )
+                if not others_pending and round_no not in plan["card_sent_rounds"]:
+                    plan["card_sent_rounds"].append(round_no)
+                    should_finish_round = True
+                self.store.kv_set("ping_plan", plan)
+            if should_finish_round:
+                try:
+                    self.pipeline.finish_round(order)
+                except Exception as e:
+                    _LOG.warning("finish_round failed: %s", e)
+            return
+        account = current
+
         res = self.pipeline.ping_account(
             provider, account,
             skip_if_active=skip_if_active,
@@ -316,27 +355,28 @@ class Scheduler:
         resets_at = aw.resets_at if (aw and aw.resets_at) else None
         span_s = (aw.span_seconds if (aw and aw.span_seconds) else 18000)
 
-        should_finish_round = False
+        ignored = res.verdict == "已忽略(跳过)"
         order = [(p.name, a.id) for p, a in self._ping_targets()]
         with self._plan_lock:
             plan = self._load_plan(day_str)
             kid = f"{provider.name}/{account.id}"
-            plan["accounts"][kid] = {
-                "round": round_no,
-                "ts": self._now_fn(),
-                "resets_at": resets_at,
-                "verdict": res.verdict,
-            }
+            if not ignored:
+                plan["accounts"][kid] = {
+                    "round": round_no,
+                    "ts": self._now_fn(),
+                    "resets_at": resets_at,
+                    "verdict": res.verdict,
+                }
 
-            if round_no < rounds_per_day:
-                now_ts = self._now_fn()
-                base_ts = resets_at if (resets_at and resets_at > now_ts) else (now_ts + span_s)
-                delay = self._rng.uniform(delay_range[0], delay_range[1]) if delay_range[1] > 0 else 0.0
-                next_ts = base_ts + delay
-                existing = self._existing_provider_times(provider.name, day_str, exclude_id=job_id)
-                next_ts = _avoid_collision(next_ts, existing, gap_range, rng=self._rng)
-                if next_ts <= cutoff_ts:
-                    self._schedule_account_job(provider, account, day_str, round_no + 1, next_ts)
+                if round_no < rounds_per_day:
+                    now_ts = self._now_fn()
+                    base_ts = resets_at if (resets_at and resets_at > now_ts) else (now_ts + span_s)
+                    delay = self._rng.uniform(delay_range[0], delay_range[1]) if delay_range[1] > 0 else 0.0
+                    next_ts = base_ts + delay
+                    existing = self._existing_provider_times(provider.name, day_str, exclude_id=job_id)
+                    next_ts = _avoid_collision(next_ts, existing, gap_range, rng=self._rng)
+                    if next_ts <= cutoff_ts:
+                        self._schedule_account_job(provider, account, day_str, round_no + 1, next_ts)
 
             # 同轮是否已无其他待执行账号 job：若是且未发图，则由最后一个收尾推飞书卡片
             round_prefix = f"ping_{day_str}_r{round_no}_"

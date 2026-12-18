@@ -1231,5 +1231,104 @@ class TestDynamicSchedulingAndJitter(Base):
             sched2.shutdown()
 
 
+def _make_fake_jwt(payload: dict) -> str:
+    import base64, json
+    raw = json.dumps(payload).encode("utf-8")
+    seg = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    return f"eyJhbGciOiJub25lIn0.{seg}.sig"
+
+
+def _write_codex_auth(home: str, email: str, account_id: str, plan: str = "plus"):
+    import json
+    os.makedirs(home, exist_ok=True)
+    tok = _make_fake_jwt({
+        "email": email,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": account_id,
+            "chatgpt_plan_type": plan,
+        },
+    })
+    with open(os.path.join(home, "auth.json"), "w", encoding="utf-8") as f:
+        json.dump({"auth_mode": "chatgpt", "tokens": {"id_token": tok}}, f)
+
+
+class TestCodexAutoDiscover(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.tmp.name, "quota.db"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_homes_dedup_free_and_new_account(self):
+        from providers.codex import CodexProvider
+        h1 = os.path.join(self.tmp.name, "h1")
+        h2 = os.path.join(self.tmp.name, "h2")
+        _write_codex_auth(h1, "b@example.com", "acc-b", "plus")
+        _write_codex_auth(h2, "b@example.com", "acc-b", "plus")
+
+        codex = CodexProvider({
+            "exe": "codex",
+            "ignore_plans": ["free"],
+            "homes": [
+                {"codex_home": h1, "tags": ["windows"]},
+                {"codex_home": h2, "tags": ["windows"]},
+            ],
+        })
+        accts = codex.accounts()
+        self.assertEqual([a.id for a in accts], ["b@example.com"])
+        self.assertEqual(accts[0].conf["codex_home"], h1)
+
+        # h2 切到 free 账号 -> 忽略；切到第三个 plus 账号 -> 自动发现
+        _write_codex_auth(h2, "free@example.com", "acc-free", "free")
+        self.assertEqual([a.id for a in codex.accounts()], ["b@example.com"])
+
+        _write_codex_auth(h2, "c@example.com", "acc-c", "plus")
+        self.assertEqual([a.id for a in codex.accounts()], ["b@example.com", "c@example.com"])
+
+    def test_rpc_free_and_switch_ignored_and_not_recorded(self):
+        from providers import codex as codex_mod
+        from providers.codex import CodexProvider
+        from core.bus import Bus
+        from core.pipeline import Pipeline
+
+        h1 = os.path.join(self.tmp.name, "h1")
+        _write_codex_auth(h1, "a@example.com", "acc-a", "plus")
+        codex = CodexProvider({
+            "exe": "codex",
+            "ignore_plans": ["free"],
+            "homes": [{"codex_home": h1}],
+        })
+        codex.name = "codex"
+        acct = codex.accounts()[0]
+
+        orig = codex_mod.read_limits
+        try:
+            # 读数途中切号 -> ignored
+            codex_mod.read_limits = lambda *a, **k: ({"accountId": "acc-other", "rateLimits": {"planType": "plus"}}, None)
+            snap_sw = codex.read(acct)
+            self.assertTrue(snap_sw.ignored)
+
+            # RPC 实时降级为 free -> ignored 且缓存隐藏
+            codex_mod.read_limits = lambda *a, **k: ({"accountId": "acc-a", "rateLimits": {"planType": "free"}}, None)
+            pipe = Pipeline([codex], self.store, Bus(), {})
+            pipe.read_all()
+            self.assertEqual(self.store.latest(provider="codex", account="a@example.com"), [])
+            self.assertEqual(codex.accounts(), [])
+
+            # ping 也不记录 ping_runs
+            res = pipe.ping_account(codex, acct)
+            self.assertEqual(res.verdict, "已忽略(跳过)")
+            self.assertIsNone(self.store.last_ping("codex", "a@example.com"))
+
+            # auth.json 刷新（mtime 变化）后解除忽略缓存
+            auth_p = os.path.join(h1, "auth.json")
+            st = os.stat(auth_p)
+            os.utime(auth_p, (st.st_atime, st.st_mtime + 10))
+            self.assertEqual([a.id for a in codex.accounts()], ["a@example.com"])
+        finally:
+            codex_mod.read_limits = orig
+
+
 if __name__ == "__main__":
     unittest.main()

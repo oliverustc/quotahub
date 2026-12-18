@@ -33,6 +33,7 @@ class QuotaSnapshot:
     plan: str | None = None
     ok: bool = True
     error: str | None = None
+    ignored: bool = False
     fetched_at: float = field(default_factory=time.time)
     source: str = ""
 

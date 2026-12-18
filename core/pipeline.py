@@ -69,6 +69,8 @@ class Pipeline:
         return [(p, a) for p in self.providers if capability in p.capabilities for a in p.accounts()]
 
     def _ingest(self, provider, account, snap, count_rollover=True):
+        if getattr(snap, "ignored", False):
+            return
         with self.store.transaction():
             prev = self.store.latest(provider=provider.name, account=account.id, ok_only=True)
             self.store.add_snapshot(snap)
@@ -146,6 +148,10 @@ class Pipeline:
                   sleep_fn=time.sleep):
         pre = preflight if preflight is not None else provider.read(account)
         self._ingest(provider, account, pre)
+        if getattr(pre, "ignored", False):
+            return PingResult(provider.name, account.id, True,
+                              f"{account.id} 已忽略，跳过 ping",
+                              verdict="已忽略(跳过)", attempts=0, before=pre, after=pre)
         if not allow_reanchor:
             w = provider.anchor_window(pre, account)
             if not w or not w.resets_at or w.resets_at <= time.time():
