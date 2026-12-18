@@ -104,9 +104,12 @@ class Scheduler:
         sample = jobs.get("sample") or {}
         if sample.get("interval_minutes"):
             jitter = int(sample["jitter_s"]) if sample.get("jitter_s") else None
-            self.sched.add_job(pipeline.sample, IntervalTrigger(minutes=sample["interval_minutes"]),
-                               id="sample", name="静默采样", misfire_grace_time=300,
-                               coalesce=True, max_instances=1, jitter=jitter)
+            self.sched.add_job(
+                pipeline.sample,
+                IntervalTrigger(minutes=sample["interval_minutes"], jitter=jitter, timezone=self._tz),
+                id="sample", name="静默采样", misfire_grace_time=300,
+                coalesce=True, max_instances=1,
+            )
 
         for i, expr in enumerate((jobs.get("model_watch") or {}).get("cron") or []):
             self.sched.add_job(pipeline.watch, CronTrigger.from_crontab(expr, timezone=self._tz),

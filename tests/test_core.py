@@ -1057,13 +1057,18 @@ class TestDynamicSchedulingAndJitter(Base):
 
         agy = AntigravityProvider({"accounts": []})
         codex = CodexProvider({"accounts": []})
-        w_zero = Window("5h", "5小时", 0, NOW + 3600, 18000)
-        w_used = Window("5h", "5小时", 5, NOW + 3600, 18000)
+        w_locked_zero = Window("5h", "5小时", 0, NOW + 3600, 18000)      # 已锁定（远早于 now+5h）
+        w_drift_zero = Window("5h", "5小时", 0, NOW + 18000 - 6, 18000)  # 空窗漂移（紧贴 now+5h）
+        w_used = Window("5h", "5小时", 5, NOW + 18000 - 6, 18000)
         w_exp = Window("5h", "5小时", 5, NOW - 10, 18000)
 
-        self.assertTrue(agy.window_is_active(w_zero, NOW))
+        self.assertTrue(agy.window_is_active(w_locked_zero, NOW))
+        self.assertFalse(agy.window_is_active(w_drift_zero, NOW))
+        self.assertTrue(agy.window_is_active(w_used, NOW))
         self.assertFalse(agy.window_is_active(w_exp, NOW))
-        self.assertFalse(codex.window_is_active(w_zero, NOW))
+
+        self.assertFalse(codex.window_is_active(w_locked_zero, NOW))
+        self.assertFalse(codex.window_is_active(w_drift_zero, NOW))
         self.assertTrue(codex.window_is_active(w_used, NOW))
         self.assertFalse(codex.window_is_active(w_exp, NOW))
 
@@ -1188,6 +1193,8 @@ class TestDynamicSchedulingAndJitter(Base):
         cur = [early_ts]
         sched = Scheduler(pipe, self.store, conf, now_fn=lambda: cur[0], rng=random.Random(1))
         try:
+            sample_job = sched.sched.get_job("sample")
+            self.assertEqual(sample_job.trigger.jitter, 300)
             r1_jobs = [j for j in sched.sched.get_jobs() if j.id.startswith("ping_2026-12-14_r1_")]
             self.assertEqual(len(r1_jobs), 2)
             t_list = sorted(j.trigger.run_date.timestamp() for j in r1_jobs)

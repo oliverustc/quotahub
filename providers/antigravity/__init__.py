@@ -126,6 +126,15 @@ class AntigravityProvider(Provider):
     def anchor_window(self, snap: QuotaSnapshot, account: Account):
         return snap.window(f"{self._bucket(account)}-5h")
 
+    def window_is_active(self, window, now: float) -> bool:
+        if not window or not window.resets_at or window.resets_at <= now:
+            return False
+        if (window.used_percent or 0) > 0:
+            return True
+        # used_percent == 0 时，空窗期 /usage 会把 resets_at 漂移为 now + span（约 5h），视为未激活
+        span = window.span_seconds or H5
+        return abs(window.resets_at - (now + span)) > 120
+
     def display_windows(self, snap: QuotaSnapshot, account: Account):
         prefix = self._bucket(account) + "-"
         return [w for w in snap.windows if w.id.startswith(prefix)]
